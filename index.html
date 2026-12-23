@@ -30,6 +30,13 @@
 
   const app = initializeApp(firebaseConfig);
   const db  = getDatabase(app);
+  let activePresencePath = null;
+  let presenceConnectionUnsubscribe = null;
+
+  const reportFirebaseError = (operation, error) => {
+    console.error(`[Firebase] ${operation} failed`, error);
+    window.dispatchEvent(new CustomEvent('firebase-operation-error', {detail:{operation}}));
+  };
 
   // ── Expose DB helpers on window so the rest of the app can use them ──
   window._fb = {
@@ -40,12 +47,6 @@
       const obj = snap.val();
       return Object.values(obj);
     },
-    // Save full users array (admin bulk write)
-    setUsers: async (arr) => {
-      const obj = {};
-      arr.forEach(u => { obj[u.id] = u; });
-      await set(ref(db, 'users'), obj);
-    },
     // Add single user
     addUser: async (user) => {
       await set(ref(db, 'users/' + user.id), user);
@@ -55,31 +56,63 @@
       await update(ref(db, 'users/' + uid), data);
     },
     // Listen for users changes (admin panel live update)
-    listenUsers: (cb) => {
-      onValue(ref(db, 'users'), snap => {
-        cb(snap.exists() ? Object.values(snap.val()) : []);
-      });
-    },
+    listenUsers: (cb, onError) => onValue(ref(db, 'users'), snap => {
+      cb(snap.exists() ? Object.values(snap.val()) : []);
+    }, error => {
+      reportFirebaseError('users listener', error);
+      if (onError) onError(error);
+    }),
+    // Listen to one student's status and access changes
+    listenUser: (uid, cb, onError) => onValue(ref(db, 'users/' + uid), snap => {
+      cb(snap.exists() ? snap.val() : null);
+    }, error => {
+      reportFirebaseError('student account listener', error);
+      if (onError) onError(error);
+    }),
     // Delete user from /users/{uid} AND /presence/{uid}
     deleteUser: async (uid) => {
       await remove(ref(db, 'users/' + uid));
       await remove(ref(db, 'presence/' + uid));
     },
-    // Online presence
+    // Keep this browser session online whenever Realtime Database reconnects.
     goOnline: (uid, sessionKey) => {
-      const presRef = ref(db, 'presence/' + uid + '/' + sessionKey);
-      set(presRef, { online: true, lastSeen: serverTimestamp(), ua: navigator.userAgent });
-      onDisconnect(presRef).set({ online: false, lastSeen: serverTimestamp() });
-    },
-    goOffline: (uid, sessionKey) => {
-      const presRef = ref(db, 'presence/' + uid + '/' + sessionKey);
-      set(presRef, { online: false, lastSeen: serverTimestamp() });
-    },
-    listenPresence: (cb) => {
-      onValue(ref(db, 'presence'), snap => {
-        cb(snap.exists() ? snap.val() : {});
+      const path = 'presence/' + uid + '/' + sessionKey;
+      if (activePresencePath === path && presenceConnectionUnsubscribe) return;
+      if (presenceConnectionUnsubscribe) presenceConnectionUnsubscribe();
+      activePresencePath = path;
+      const presRef = ref(db, path);
+      presenceConnectionUnsubscribe = onValue(ref(db, '.info/connected'), snap => {
+        if (snap.val() !== true) return;
+        onDisconnect(presRef).set({ online: false, lastSeen: serverTimestamp() })
+          .then(() => set(presRef, { online: true, lastSeen: serverTimestamp(), ua: navigator.userAgent }))
+          .catch(error => reportFirebaseError('presence write', error));
+      }, error => {
+        reportFirebaseError('connection listener', error);
+        if (activePresencePath === path) {
+          presenceConnectionUnsubscribe = null;
+          activePresencePath = null;
+        }
       });
     },
+    goOffline: async (uid, sessionKey) => {
+      const path = 'presence/' + uid + '/' + sessionKey;
+      const presRef = ref(db, path);
+      if (activePresencePath === path) {
+        if (presenceConnectionUnsubscribe) presenceConnectionUnsubscribe();
+        presenceConnectionUnsubscribe = null;
+        activePresencePath = null;
+      }
+      try { await onDisconnect(presRef).cancel(); }
+      catch (error) { reportFirebaseError('cancel presence disconnect', error); }
+      try { await set(presRef, { online: false, lastSeen: serverTimestamp() }); }
+      catch (error) { reportFirebaseError('presence logout', error); }
+    },
+    listenPresence: (cb, onError) => onValue(ref(db, 'presence'), snap => {
+      cb(snap.exists() ? snap.val() : {});
+    }, error => {
+      reportFirebaseError('presence listener', error);
+      if (onError) onError(error);
+    }),
     // Notifications (admin CRUD)
     getNotifications: async () => {
       const snap = await get(ref(db, 'notifications'));
@@ -2718,6 +2751,7 @@ function autoAccess(u,id){
 function hasAccess(u,id){
   if(!u) return false;
   if(u.role==='admin') return true;
+  if(u.status==='blocked' || u.status==='pending') return false;
   const ov=(u.access||{})[id];
   if(ov==='open') return true;
   if(ov==='closed') return false;
@@ -11766,64 +11800,63 @@ const SHARH_SAMPLE = {
 // ═══════════ STORAGE ═══════════
 // ══ USER STORAGE — Firebase (shared) + localStorage fallback ══
 const getU = async () => {
-  if (window._fb?.ready) {
-    try { return await window._fb.getUsers(); } catch(e) {}
-  }
+  if (window._fb?.ready) return await window._fb.getUsers();
   return JSON.parse(localStorage.getItem('dh_users')||'[]');
 };
-const setU = async (arr) => {
-  if (window._fb?.ready) {
-    try { await window._fb.setUsers(arr); } catch(e) {}
-  }
-  localStorage.setItem('dh_users', JSON.stringify(arr));
-};
 const addUserDB = async (user) => {
-  if (window._fb?.ready) {
-    try { await window._fb.addUser(user); } catch(e) {}
-  }
+  if (window._fb?.ready) await window._fb.addUser(user);
   const arr = JSON.parse(localStorage.getItem('dh_users')||'[]');
-  arr.push(user);
-  localStorage.setItem('dh_users', JSON.stringify(arr));
+  const i = arr.findIndex(u=>u.id===user.id);
+  if (i < 0) arr.push(user); else arr[i] = {...arr[i], ...user};
+  try { localStorage.setItem('dh_users', JSON.stringify(arr)); } catch(e) { console.warn('Local user cache could not be updated', e); }
 };
 const updateUserDB = async (uid, data) => {
+  let remoteError=null;
   if (window._fb?.ready) {
-    try { await window._fb.updateUser(uid, data); return; } catch(e) {}
+    try { await window._fb.updateUser(uid, data); }
+    catch(e) { remoteError=e; }
   }
+  // Preserve a local backup even when Firebase rejects the write, but propagate the error
+  // so account administration never reports an unsaved change as successful.
   const arr = JSON.parse(localStorage.getItem('dh_users')||'[]');
   const i = arr.findIndex(u=>u.id===uid);
-  if(i>-1){ Object.assign(arr[i], data); localStorage.setItem('dh_users', JSON.stringify(arr)); }
+  if(i>-1){ Object.assign(arr[i], data); try { localStorage.setItem('dh_users', JSON.stringify(arr)); } catch(e) { console.warn('Local user cache could not be updated', e); } }
+  if(remoteError) throw remoteError;
 };
 const getCnt= k  => localStorage.getItem('dh_cnt_'+k)||'';
 const setCnt= (k,v)=> localStorage.setItem('dh_cnt_'+k, v);
 
 async function initAdmin() {
-  let us = await getU();
-  let changed = false;
+  const us = await getU();
   const adminNames = {
     '200068478': 'Omar Walid',
     '200069742': 'Admin',
     '200080126': 'Mazeeka',
     '200079322': 'Mo2ty'
   };
-  ADMIN_IDS.forEach((sid) => {
+  for (const sid of ADMIN_IDS) {
     const existing = us.find(u => u.sid === sid);
     if (!existing) {
-      us.unshift({
+      const admin = {
         id: '__admin_' + sid + '__',
         name: adminNames[sid] || ('Admin ' + sid),
         sid, email: `admin${sid}@dentalhub.com`,
         password: ADMIN_PW, role: 'admin',
         status: 'active', joined: new Date().toISOString(), solved: {}
-      });
-      changed = true;
-    } else if (existing.role !== 'admin' || existing.status !== 'active') {
-      existing.role = 'admin';
-      existing.status = 'active';
-      if (adminNames[sid]) existing.name = adminNames[sid];
-      changed = true;
+      };
+      await addUserDB(admin);
+      us.unshift(admin);
+    } else {
+      const patch = {};
+      if (existing.role !== 'admin') patch.role = 'admin';
+      if (existing.status !== 'active') patch.status = 'active';
+      if (adminNames[sid] && existing.name !== adminNames[sid]) patch.name = adminNames[sid];
+      if (Object.keys(patch).length) {
+        await updateUserDB(existing.id, patch);
+        Object.assign(existing, patch);
+      }
     }
-  });
-  if (changed) await setU(us);
+  }
 }
 
 // ═══════════ STATE ═══════════
@@ -11831,6 +11864,8 @@ const SESSION_KEY = 'sess_' + Math.random().toString(36).slice(2);
 let CU=null, CS=null, CS_CHAPTER=null;
 let _PRESENCE_DATA = {};
 let _presenceListenerRegistered = false;
+let _PRESENCE_ERROR = false;
+let _studentUserUnsubscribe = null;
 
 // ═══════════ THEME ═══════════
 function applyTheme(t){
@@ -11891,7 +11926,9 @@ async function doReg(){
   if(!name||!sid||!email||!pw) return showErr('rg-err','Please fill in all fields!');
   if(pw.length<6) return showErr('rg-err','Password must be at least 6 characters!');
   if(!email.includes('@')) return showErr('rg-err','Invalid email address!');
-  const us = await getU();
+  let us;
+  try { us = await getU(); }
+  catch(e) { console.error('Registration user lookup failed', e); return showErr('rg-err','تعذر الاتصال بقاعدة البيانات. لم يتم إنشاء الحساب.'); }
   if(us.find(u=>u.sid===sid)) return showErr('rg-err','This Student ID already exists!');
   if(us.find(u=>u.email===email)) return showErr('rg-err','This email already exists!');
 
@@ -11901,7 +11938,8 @@ async function doReg(){
   const status = inList ? 'active' : 'pending';
 
   const user={id:Date.now().toString(),name,sid,email,password:pw,role:'student',status,joined:new Date().toISOString(),solved:{},level:_regLevel,carried,access:{}};
-  await addUserDB(user);
+  try { await addUserDB(user); }
+  catch(e) { console.error('Registration save failed', e); return showErr('rg-err','فشل حفظ الحساب على قاعدة البيانات. حاول مرة أخرى.'); }
 
   if(inList){
     closeModal();
@@ -11919,7 +11957,9 @@ async function doLogin(){
   const id=document.getElementById('li-id').value.trim();
   const pw=document.getElementById('li-pw').value;
   if(!id||!pw) return showErr('li-err','Please fill in all fields!');
-  const us = await getU();
+  let us;
+  try { us = await getU(); }
+  catch(e) { console.error('Login user lookup failed', e); return showErr('li-err','تعذر الاتصال بقاعدة البيانات. حاول مرة أخرى.'); }
   const u=us.find(x=>(x.sid===id||x.email===id||x.name===id)&&x.password===pw);
   if(!u) return showErr('li-err','Incorrect credentials!');
   if(u.status==='pending') return showErr('li-err','⏳ Your account is awaiting admin approval.');
@@ -11931,9 +11971,41 @@ async function doLogin(){
 
 function setSession(u){ CU=u; localStorage.setItem('dh_session',u.id); }
 
+function stopStudentUserListener(){
+  if(_studentUserUnsubscribe){ _studentUserUnsubscribe(); _studentUserUnsubscribe=null; }
+}
+function watchStudentUser(){
+  stopStudentUserListener();
+  if(!CU || CU.role==='admin' || !window._fb?.ready || !window._fb.listenUser) return;
+  const watchedId=CU.id;
+  _studentUserUnsubscribe=window._fb.listenUser(watchedId, fresh=>{
+    if(!CU || CU.id!==watchedId) return;
+    if(!fresh || fresh.status==='blocked' || fresh.status==='pending'){
+      const message=fresh?.status==='blocked'?'🚫 تم حظر الحساب. تم تسجيل خروجك.':'تم إيقاف الحساب أو حذفه. تم تسجيل خروجك.';
+      doLogout();
+      showToast(message);
+      return;
+    }
+    const openSubjectId=CS?.id;
+    CU={...CU,...fresh};
+    DASH_LEVEL=userLevel(CU);
+    if(openSubjectId && !hasAccess(CU,openSubjectId)){
+      CS=null; CS_CHAPTER=null;
+      goHome();
+      showToast('تم إغلاق صلاحية المادة وتم إرجاعك للوحة المواد.');
+      return;
+    }
+    if(document.getElementById('dash-page')?.style.display!=='none') renderDash();
+  }, error=>{
+    console.error('Could not monitor the current student account', error);
+    showToast('تعذر متابعة حالة الحساب مباشرة من Firebase.');
+  });
+}
+
 function doLogout(){
+  stopStudentUserListener();
   if(CU && window._fb?.ready) window._fb.goOffline(CU.id, SESSION_KEY);
-  CU=null; CS=null;
+  CU=null; CS=null; CS_CHAPTER=null;
   localStorage.removeItem('dh_session');
   document.getElementById('app').style.display='none';
   document.getElementById('landing').style.display='block';
@@ -11949,6 +12021,7 @@ function showApp(u){
   document.getElementById('adm-btn').style.display=u.role==='admin'?'block':'none';
   if(window._fb?.ready) window._fb.goOnline(u.id, SESSION_KEY);
   DASH_LEVEL = u.role==='admin' ? null : userLevel(u);
+  watchStudentUser();
   goHome();
 }
 
@@ -11968,6 +12041,13 @@ function goAdmin(){
   _hPush({page:'admin'},'#admin');
   renderAdmin();
 }
+
+window.addEventListener('fb-ready',()=>{
+  if(!CU) return;
+  window._fb?.goOnline(CU.id, SESSION_KEY);
+  watchStudentUser();
+  if(CU.role==='admin' && document.getElementById('admin-page')?.style.display==='block') renderAdmin();
+});
 
 // ═══════════ DASHBOARD ═══════════
 function openLevel(id){ DASH_LEVEL=id; renderDash(); window.scrollTo(0,0); }
@@ -14797,25 +14877,47 @@ function bcLbRender(){
 async function renderAdmin(){
   let us;
   if(window._fb?.ready){
-    us = await window._fb.getUsers();
+    try { us = await window._fb.getUsers(); }
+    catch(e){
+      console.error('Admin user list load failed', e);
+      const stats=document.getElementById('adm-stats');
+      const tbody=document.getElementById('u-tbody');
+      if(stats) stats.innerHTML='<div style="color:var(--danger);font-family:Cairo,sans-serif;padding:12px">تعذّر تحميل الطلاب من Firebase. راجع اتصال قاعدة البيانات وصلاحيات القراءة.</div>';
+      if(tbody) tbody.innerHTML='<tr><td colspan="7" style="text-align:center;color:var(--danger);font-family:Cairo,sans-serif;padding:20px">بيانات الطلاب لم تُحمّل؛ لم يتم عرض قائمة محلية بديلة.</td></tr>';
+      showToast('فشل تحميل الطلاب من Firebase.');
+      return;
+    }
     if(!window._fbAdminListener){
       window._fbAdminListener = true;
       window._fb.listenUsers(users=>{
         _renderAdminTable(users.filter(u=>u.role!=='admin'));
+      }, error=>{
+        console.error('Admin users listener failed', error);
+        window._fbAdminListener = false;
+        showToast('توقفت متابعة تحديثات الطلاب من Firebase.');
       });
     }
     if(!_presenceListenerRegistered){
       _presenceListenerRegistered = true;
       window._fb.listenPresence(data=>{
+        _PRESENCE_ERROR = false;
         _PRESENCE_DATA = data || {};
-        // update only presence cells without full re-render
         document.querySelectorAll('[data-presence-uid]').forEach(td=>{
           td.innerHTML = buildPresenceCell(td.dataset.presenceUid);
         });
+      }, error=>{
+        console.error('Admin presence listener failed', error);
+        _presenceListenerRegistered = false;
+        _PRESENCE_ERROR = true;
+        document.querySelectorAll('[data-presence-uid]').forEach(td=>{
+          td.innerHTML = buildPresenceCell(td.dataset.presenceUid);
+        });
+        showToast('تعذّر قراءة حالة الأونلاين من Firebase.');
       });
     }
   } else {
     us = JSON.parse(localStorage.getItem('dh_users')||'[]');
+    showToast('Firebase غير جاهز؛ البيانات المعروضة محلية على هذا الجهاز فقط.');
   }
   _renderAdminTable(us.filter(u=>u.role!=='admin'));
 }
@@ -14843,6 +14945,7 @@ function _relTime(ts){
 }
 
 function buildPresenceCell(uid){
+  if(_PRESENCE_ERROR) return `<span class="pdot"><span class="pdot-circle offline"></span><span style="color:var(--danger)">غير متاح</span></span>`;
   const sessions = _PRESENCE_DATA[uid];
   if(!sessions) return `<span class="pdot"><span class="pdot-circle offline"></span><span style="color:var(--muted)">—</span></span>`;
   const entries = Object.entries(sessions).map(([k,s])=>({...s,_key:k}));
@@ -14900,7 +15003,9 @@ function _renderAdminTable(us){
 }
 
 async function admAct(uid,st){
-  await updateUserDB(uid, {status: st});
+  if(!window._fb?.ready) return showToast('Firebase غير متصل؛ لم يتم حفظ التغيير.');
+  try { await updateUserDB(uid, {status: st}); }
+  catch(e) { console.error('Student status update failed', e); return showToast('فشل حفظ حالة الطالب على Firebase.'); }
   renderAdmin();
   showToast({active:'✅ Student approved!',blocked:'🚫 Student blocked',pending:'⏳ Updated'}[st]||'تم');
 }
@@ -14934,7 +15039,9 @@ function setAcc(id,v){
 function closeAccModal(){ _accUid=null; document.getElementById('acc-modal').classList.remove('show'); }
 async function saveAccModal(){
   if(!_accUid) return;
-  await updateUserDB(_accUid,{level:_accLevel, access:_accState});
+  if(!window._fb?.ready) return showToast('Firebase غير متصل؛ لم يتم حفظ صلاحيات المواد.');
+  try { await updateUserDB(_accUid,{level:_accLevel, access:_accState}); }
+  catch(e) { console.error('Subject access update failed', e); return showToast('فشل حفظ صلاحيات المواد على Firebase.'); }
   closeAccModal();
   showToast('✅ Subject access saved');
   renderAdmin();
@@ -14984,24 +15091,33 @@ function showToast(msg){
   t.textContent=msg; t.classList.add('show');
   setTimeout(()=>t.classList.remove('show'),3000);
 }
+window.addEventListener('firebase-operation-error',event=>{
+  if(CU && event.detail?.operation==='presence write') showToast('تعذر تسجيل حالة الأونلاين على Firebase.');
+});
 
 // ═══════════ INIT ═══════════
 (async function(){
   renderLanding();
-  // Wait for Firebase if available, else proceed immediately
+  // Wait briefly for Firebase, but the fb-ready listener above also recovers late connections.
   if(!window._fb?.ready){
     await new Promise(res=>{
-      const t=setTimeout(res,2500); // max wait 2.5s
+      const t=setTimeout(res,2500);
       window.addEventListener('fb-ready',()=>{ clearTimeout(t); res(); },{once:true});
     });
   }
-  await initAdmin();
+  try { await initAdmin(); }
+  catch(e) { console.error('Firebase admin initialization failed', e); showToast('تعذر التحقق من قاعدة البيانات. جرّب تسجيل الدخول بعد عودة الاتصال.'); }
   const sid=localStorage.getItem('dh_session');
   if(sid){
-    const us = await getU();
-    const u=us.find(x=>x.id===sid);
-    if(u&&u.status==='active'){ setSession(u); showApp(u); }
-    else localStorage.removeItem('dh_session');
+    try {
+      const us = await getU();
+      const u=us.find(x=>x.id===sid);
+      if(u&&u.status==='active'){ setSession(u); showApp(u); }
+      else if(!u || u.status==='blocked' || u.status==='pending') localStorage.removeItem('dh_session');
+    } catch(e) {
+      console.error('Saved session verification failed', e);
+      showToast('تعذر التحقق من الجلسة بسبب اتصال Firebase؛ سنحتفظ بها للمحاولة لاحقاً.');
+    }
   }
   document.getElementById('auth-modal').addEventListener('click',function(e){ if(e.target===this)closeModal(); });
   document.getElementById('del-confirm-btn').addEventListener('click', confirmDeleteUser);
