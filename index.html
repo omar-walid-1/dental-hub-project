@@ -2254,7 +2254,7 @@ footer{background:var(--card);border-top:1px solid var(--border);padding:32px;te
       <button class="bhero bhero-s" onclick="document.getElementById('prev-sec').scrollIntoView({behavior:'smooth'})"'>Browse Subjects ↓</button>
     </div>
     <div class="hero-stats">
-      <div class="hs"><div class="n"><em>5</em></div><div class="l">Subjects</div></div>
+      <div class="hs"><div class="n"><em id="land-sc">7</em></div><div class="l">Subjects</div></div>
       <div class="hs"><div class="n" id="land-qc">0</div><div class="l">Questions</div></div>
       <div class="hs"><div class="n"><em>∞</em></div><div class="l">Revisions</div></div>
     </div>
@@ -2687,7 +2687,10 @@ function hasAccess(u,id){
   if(ov==='closed') return false;
   return autoAccess(u,id);
 }
-const mySubjects = () => SUBJECTS.filter(s=>hasAccess(CU,s.id));
+// user's subjects from both levels (subjects with no content yet are skipped)
+const mySubjects = () => ALL_SUBJ().filter(s=>(QS[s.id]||[]).length && hasAccess(CU,s.id));
+// every question in the site, all levels
+const siteQuestionCount = () => ALL_SUBJ().reduce((n,s)=>n+(QS[s.id]||[]).length,0) + (ANATOMY_MATCHING_QS||[]).length;
 
 // ═══════════ CHAPTER CONFIG (subjects that use the chapter selector) ═══════════
 const CHAPTER_CONFIG = {
@@ -11974,7 +11977,7 @@ function renderDash(){
     }
   }
   const _ds=document.getElementById('d-subj'); if(_ds) _ds.textContent=mySubjects().length;
-  document.getElementById('d-tq').textContent=tq;
+  document.getElementById('d-tq').textContent=siteQuestionCount();
   document.getElementById('d-st').textContent=ts;
   document.getElementById('d-sol').textContent=sol;
 }
@@ -14927,18 +14930,16 @@ async function confirmDeleteUser(){
 function renderLanding(){
   const g=document.getElementById('prev-grid');
   g.innerHTML='';
-  let tq=0;
+  const sc=document.getElementById('land-sc');
+  if(sc) sc.textContent=ALL_SUBJ().filter(s=>(QS[s.id]||[]).length).length;
   SUBJECTS.forEach(s=>{
-    tq+=(QS[s.id]||[]).length;
     const c=document.createElement('div');
     c.className='sprev'; c.style.setProperty('--sc',s.color);
     c.innerHTML=`<div class="lk"><div class="lk-msg">🔒 سجل للدخول</div></div><span class="si">${s.icon}</span><div class="sn">${s.name}</div><div class="sa">${s.nameAr}</div>`;
     c.onclick=()=>openModal('reg');
     g.appendChild(c);
   });
-  var qcEl = document.getElementById('land-qc');
-  if(qcEl){ animateCounter(qcEl, tq, 1200); }
-  else { document.getElementById('land-qc').innerHTML=`<em>${tq}</em>`; }
+  setTimeout(()=>animateCounter(document.getElementById('land-qc'), siteQuestionCount(), 1200), 0);
 }
 
 // ═══════════ TOAST ═══════════
@@ -15085,7 +15086,7 @@ function buildAnalyticsData(){
   const solved = (CU&&CU.solved)||{};
   const result = [];
   mySubjects().forEach(s=>{
-    const qs = QS[s.id]||[];
+    const qs = (QS[s.id]||[]).filter(q=>q.options);
     const topicMap = {}; // topicKey -> {correct, wrong, total}
     qs.forEach(q=>{
       const key = getQuestionTopic(s.id, q);
@@ -15121,7 +15122,7 @@ function renderProgressTracker(){
   const solved = CU.solved || {};
   let totalQ = 0, totalSolved = 0;
   const rows = mySubjects().map(s=>{
-    const qs = QS[s.id]||[];
+    const qs = (QS[s.id]||[]).filter(q=>q.options);
     const matchQs = s.id==='anatomy' ? (ANATOMY_MATCHING_QS||[]) : [];
     const done = qs.filter(q=>solved[s.id+'_'+q.id]!==undefined).length;
     const matchDone = matchQs.filter(q=>_mState[q.id]?.checked).length;
