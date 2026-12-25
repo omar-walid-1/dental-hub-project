@@ -30,84 +30,100 @@
 
   const app = initializeApp(firebaseConfig);
   const db  = getDatabase(app);
+  let activePresencePath = null;
+  let presenceConnectionUnsubscribe = null;
+
+  const reportFirebaseError = (operation, error) => {
+    console.error(`[Firebase] ${operation} failed`, error);
+    window.dispatchEvent(new CustomEvent('firebase-operation-error', {detail:{operation}}));
+  };
 
   // ── Expose DB helpers on window so the rest of the app can use them ──
   window._fb = {
-    // Get all users
     getUsers: async () => {
       const snap = await get(ref(db, 'users'));
       if (!snap.exists()) return [];
-      const obj = snap.val();
-      return Object.values(obj);
+      return Object.values(snap.val());
     },
-    // Save full users array (admin bulk write)
-    setUsers: async (arr) => {
-      const obj = {};
-      arr.forEach(u => { obj[u.id] = u; });
-      await set(ref(db, 'users'), obj);
-    },
-    // Add single user
-    addUser: async (user) => {
-      await set(ref(db, 'users/' + user.id), user);
-    },
-    // Update single user field
-    updateUser: async (uid, data) => {
-      await update(ref(db, 'users/' + uid), data);
-    },
-    // Listen for users changes (admin panel live update)
-    listenUsers: (cb) => {
-      onValue(ref(db, 'users'), snap => {
-        cb(snap.exists() ? Object.values(snap.val()) : []);
-      });
-    },
-    // Delete user from /users/{uid} AND /presence/{uid}
+    // Add/update one account at a time; never replace the shared users tree.
+    addUser: async (user) => { await set(ref(db, 'users/' + user.id), user); },
+    updateUser: async (uid, data) => { await update(ref(db, 'users/' + uid), data); },
+    listenUsers: (cb, onError) => onValue(ref(db, 'users'), snap => {
+      cb(snap.exists() ? Object.values(snap.val()) : []);
+    }, error => {
+      reportFirebaseError('users listener', error);
+      if (onError) onError(error);
+    }),
+    watchUser: (uid, cb, onError) => onValue(ref(db, 'users/' + uid), snap => {
+      cb(snap.exists() ? snap.val() : null);
+    }, error => {
+      reportFirebaseError('student account listener', error);
+      if (onError) onError(error);
+    }),
     deleteUser: async (uid) => {
       await remove(ref(db, 'users/' + uid));
       await remove(ref(db, 'presence/' + uid));
     },
-    // Live watch on one user's record (block / access / delete)
-    watchUser: (uid, cb) => onValue(ref(db, 'users/' + uid), snap => cb(snap.exists() ? snap.val() : null),
-      err => console.warn('watchUser', err)),
-    // Online presence — re-announced after every reconnect (phone lock, network drop)
+    // Re-announce presence after connection resumes (e.g. phone sleep/network loss).
     goOnline: (uid, sessionKey) => {
-      if (window._presStop) window._presStop();
-      const presRef = ref(db, 'presence/' + uid + '/' + sessionKey);
-      window._presStop = onValue(ref(db, '.info/connected'), snap => {
+      const path = 'presence/' + uid + '/' + sessionKey;
+      if (activePresencePath === path && presenceConnectionUnsubscribe) return;
+      if (presenceConnectionUnsubscribe) presenceConnectionUnsubscribe();
+      activePresencePath = path;
+      const presRef = ref(db, path);
+      presenceConnectionUnsubscribe = onValue(ref(db, '.info/connected'), snap => {
         if (snap.val() !== true) return;
         onDisconnect(presRef).set({ online: false, lastSeen: serverTimestamp(), ua: navigator.userAgent })
           .then(() => set(presRef, { online: true, lastSeen: serverTimestamp(), ua: navigator.userAgent }))
-          .catch(err => console.warn('presence', err));
+          .catch(error => reportFirebaseError('presence write', error));
+      }, error => {
+        reportFirebaseError('connection listener', error);
+        if (activePresencePath === path) {
+          presenceConnectionUnsubscribe = null;
+          activePresencePath = null;
+        }
       });
     },
-    goOffline: (uid, sessionKey) => {
-      if (window._presStop) { window._presStop(); window._presStop = null; }
-      const presRef = ref(db, 'presence/' + uid + '/' + sessionKey);
-      set(presRef, { online: false, lastSeen: serverTimestamp() });
+    goOffline: async (uid, sessionKey) => {
+      const path = 'presence/' + uid + '/' + sessionKey;
+      const presRef = ref(db, path);
+      if (activePresencePath === path) {
+        if (presenceConnectionUnsubscribe) presenceConnectionUnsubscribe();
+        presenceConnectionUnsubscribe = null;
+        activePresencePath = null;
+      }
+      try { await onDisconnect(presRef).cancel(); }
+      catch (error) { reportFirebaseError('cancel presence disconnect', error); }
+      try { await set(presRef, { online: false, lastSeen: serverTimestamp() }); }
+      catch (error) { reportFirebaseError('presence logout', error); }
     },
-    listenPresence: (cb) => {
-      onValue(ref(db, 'presence'), snap => {
-        cb(snap.exists() ? snap.val() : {});
-      });
+    listenPresence: (cb, onError) => onValue(ref(db, 'presence'), snap => {
+      cb(snap.exists() ? snap.val() : {});
+    }, error => {
+      reportFirebaseError('presence listener', error);
+      if (onError) onError(error);
+    }),
+    // Shared subject visibility overrides for everyone; null removes the override.
+    setSubjectAll: async (id, v) => {
+      try { await set(ref(db, 'subjectAccess/' + id), v || null); }
+      catch (error) { reportFirebaseError('global subject access write', error); throw error; }
     },
-    // Notifications (admin CRUD)
+    watchSubjectAll: (cb, onError) => onValue(ref(db, 'subjectAccess'), snap => cb(snap.val() || {}), error => {
+      reportFirebaseError('global subject access listener', error);
+      if (onError) onError(error);
+    }),
     getNotifications: async () => {
       const snap = await get(ref(db, 'notifications'));
       if (!snap.exists()) return [];
       const obj = snap.val();
       return Object.values(obj).sort((a,b)=>(b.createdAt||0)-(a.createdAt||0));
     },
-    addNotification: async (notif) => {
-      await set(ref(db, 'notifications/' + notif.id), notif);
-    },
-    deleteNotification: async (id) => {
-      await remove(ref(db, 'notifications/' + id));
-    },
-    listenNotifications: (cb) => {
-      onValue(ref(db, 'notifications'), snap => {
-        const arr = snap.exists() ? Object.values(snap.val()).sort((a,b)=>(b.createdAt||0)-(a.createdAt||0)) : [];
-        cb(arr);
-      });
-    },
+    addNotification: async (notif) => { await set(ref(db, 'notifications/' + notif.id), notif); },
+    deleteNotification: async (id) => { await remove(ref(db, 'notifications/' + id)); },
+    listenNotifications: (cb) => onValue(ref(db, 'notifications'), snap => {
+      const arr = snap.exists() ? Object.values(snap.val()).sort((a,b)=>(b.createdAt||0)-(a.createdAt||0)) : [];
+      cb(arr);
+    }),
     ready: true
   };
 
@@ -1607,11 +1623,15 @@ footer{background:var(--card);border-top:1px solid var(--border);padding:32px;te
 .search-clear:hover{background:rgba(230,57,70,.1);border-color:var(--danger);color:var(--danger)}
 .search-results{
   background:var(--card);border:1px solid var(--border);
-  border-radius:var(--radius);overflow:hidden;
+  border-radius:var(--radius);overflow-x:hidden;overflow-y:auto;max-height:65vh;
   box-shadow:var(--shadow);
   display:none;margin-top:8px;
 }
 .search-results.show{display:block}
+/* keep the icon and ✕ on the input, not in the middle of the results */
+.search-wrap .search-icon,.search-wrap .search-clear{top:21px}
+.sr-snip{font-size:11.5px;color:var(--muted);line-height:1.6;margin-top:3px;word-break:break-word}
+.sr-snip mark{background:rgba(245,158,11,.3);color:inherit;border-radius:3px}
 .sr-group-label{font-family:'Cairo',sans-serif;font-size:10px;font-weight:800;color:var(--muted);letter-spacing:.6px;padding:10px 16px 5px;background:var(--bg2);text-transform:uppercase}
 .sr-item{padding:12px 16px;display:flex;align-items:center;gap:11px;cursor:pointer;transition:background .15s;border-bottom:1px solid rgba(0,180,216,.05)}
 .sr-item:last-child{border-bottom:none}
@@ -2521,7 +2541,7 @@ footer{background:var(--card);border-top:1px solid var(--border);padding:32px;te
       </div>
       <!-- Search Bar -->
       <div class="search-wrap" id="dash-search-wrap">
-        <input class="search-input" id="dash-search" placeholder="🔍  Search subjects or chapters..." autocomplete="off" oninput="onSearch(this.value)" onfocus="onSearch(this.value)">
+        <input class="search-input" id="dash-search" placeholder="🔍  Search lectures, notes or questions..." autocomplete="off" oninput="onSearch(this.value)" onfocus="onSearch(this.value)">
         <span class="search-icon">🔍</span>
         <button class="search-clear" id="search-clear" onclick="clearSearch()">✕</button>
         <div class="search-results" id="search-results"></div>
@@ -2607,6 +2627,13 @@ footer{background:var(--card);border-top:1px solid var(--border);padding:32px;te
       <div class="adm-badge">Admin — Omar Walid</div>
     </div>
     <div class="adm-stats" id="adm-stats"></div>
+    <div class="scard2">
+      <details>
+        <summary style="cursor:pointer;font-weight:800;color:var(--white);font-family:'Cairo',sans-serif">📚 فتح وقفل المواد للكل</summary>
+        <p dir="rtl" style="font-size:12px;color:var(--muted);font-family:'Cairo',sans-serif;margin:8px 0">"للكل" بتمشي على كل الطلبة، حتى الجداد، وبتغلب إعداد الطالب نفسه. "عادي" بترجع كل طالب لإعداده.</p>
+        <div id="adm-subjects"></div>
+      </details>
+    </div>
     <div class="scard2">
       <h3>👥 Users</h3>
       <input class="nmf-input" id="adm-search" type="search" autocomplete="off" dir="auto" placeholder="🔍 دور بالاسم أو الرقم أو الإيميل..." oninput="_renderAdminTable(window._ADM_USERS)" style="width:100%;margin:4px 0 10px">
@@ -2744,6 +2771,8 @@ const SUBJECTS_202 = [
 ];
 let DASH_LEVEL = null; // null = folders view
 // ── Access control ──
+let GLOBAL_ACCESS={};
+try{ GLOBAL_ACCESS=JSON.parse(localStorage.getItem('dh_global')||'{}')||{}; }catch(e){}
 const ALL_SUBJ = () => SUBJECTS.concat(SUBJECTS_201, SUBJECTS_202);
 const LEVEL_IDS = ['102','201','202'];
 const userLevel = u => (u && u.level) || '102';   // old accounts = 102
@@ -2754,6 +2783,8 @@ function autoAccess(u,id){
 function hasAccess(u,id){
   if(!u) return false;
   if(u.role==='admin') return true;
+  if(u.status==='blocked' || u.status==='pending') return false;
+  if(GLOBAL_ACCESS[id]) return GLOBAL_ACCESS[id]==='open';   // "for everyone" beats the personal setting
   const ov=(u.access||{})[id];
   if(ov==='open') return true;
   if(ov==='closed') return false;
@@ -12343,64 +12374,87 @@ const SHARH_SAMPLE = {
 // ═══════════ STORAGE ═══════════
 // ══ USER STORAGE — Firebase (shared) + localStorage fallback ══
 const getU = async () => {
-  if (window._fb?.ready) {
-    try { return await window._fb.getUsers(); } catch(e) {}
-  }
+  if (window._fb?.ready) return await window._fb.getUsers();
   return JSON.parse(localStorage.getItem('dh_users')||'[]');
 };
-const setU = async (arr) => {
-  if (window._fb?.ready) {
-    try { await window._fb.setUsers(arr); } catch(e) {}
-  }
-  localStorage.setItem('dh_users', JSON.stringify(arr));
-};
 const addUserDB = async (user) => {
-  if (window._fb?.ready) {
-    try { await window._fb.addUser(user); } catch(e) {}
-  }
+  if (window._fb?.ready) await window._fb.addUser(user);
   const arr = JSON.parse(localStorage.getItem('dh_users')||'[]');
-  arr.push(user);
-  localStorage.setItem('dh_users', JSON.stringify(arr));
+  const i = arr.findIndex(u=>u.id===user.id);
+  if (i < 0) arr.push(user); else arr[i] = {...arr[i], ...user};
+  try { localStorage.setItem('dh_users', JSON.stringify(arr)); } catch(e) { console.warn('Local user cache could not be updated', e); }
 };
 const updateUserDB = async (uid, data) => {
+  let remoteError=null;
   if (window._fb?.ready) {
-    try { await window._fb.updateUser(uid, data); return; } catch(e) {}
+    try { await window._fb.updateUser(uid, data); }
+    catch(e) { remoteError=e; }
   }
+  // Retain a local backup, but never report a failed Firebase write as successful.
   const arr = JSON.parse(localStorage.getItem('dh_users')||'[]');
   const i = arr.findIndex(u=>u.id===uid);
-  if(i>-1){ Object.assign(arr[i], data); localStorage.setItem('dh_users', JSON.stringify(arr)); }
+  if(i>-1){ Object.assign(arr[i], data); try { localStorage.setItem('dh_users', JSON.stringify(arr)); } catch(e) { console.warn('Local user cache could not be updated', e); } }
+  if(remoteError) throw remoteError;
 };
 const getCnt= k  => localStorage.getItem('dh_cnt_'+k)||'';
 const setCnt= (k,v)=> localStorage.setItem('dh_cnt_'+k, v);
 
 async function initAdmin() {
-  let us = await getU();
-  let changed = false;
+  if(!window._fb?.ready) throw new Error('Firebase is not ready');
+  const us = await getU();
   const adminNames = {
     '200068478': 'Omar Walid',
     '200069742': 'Admin',
     '200080126': 'Mazeeka',
     '200079322': 'Mo2ty'
   };
-  ADMIN_IDS.forEach((sid) => {
+  for (const sid of ADMIN_IDS) {
     const existing = us.find(u => u.sid === sid);
     if (!existing) {
-      us.unshift({
+      const admin = {
         id: '__admin_' + sid + '__',
         name: adminNames[sid] || ('Admin ' + sid),
         sid, email: `admin${sid}@dentalhub.com`,
         password: ADMIN_PW, role: 'admin',
         status: 'active', joined: new Date().toISOString(), solved: {}
-      });
-      changed = true;
-    } else if (existing.role !== 'admin' || existing.status !== 'active') {
-      existing.role = 'admin';
-      existing.status = 'active';
-      if (adminNames[sid]) existing.name = adminNames[sid];
-      changed = true;
+      };
+      await addUserDB(admin);
+      us.unshift(admin);
+    } else {
+      const patch = {};
+      if (existing.role !== 'admin') patch.role = 'admin';
+      if (existing.status !== 'active') patch.status = 'active';
+      if (adminNames[sid] && existing.name !== adminNames[sid]) patch.name = adminNames[sid];
+      if (Object.keys(patch).length) {
+        await updateUserDB(existing.id, patch);
+        Object.assign(existing, patch);
+      }
     }
-  });
-  if (changed) await setU(us);
+  }
+}
+let _adminInitPromise=null;
+function ensureAdminInitialized(){
+  if(!_adminInitPromise) _adminInitPromise=initAdmin().finally(()=>{_adminInitPromise=null;});
+  return _adminInitPromise;
+}
+let _sessionRestorePromise=null;
+function restoreSavedSession(){
+  const sid=localStorage.getItem('dh_session');
+  if(!sid || CU || !window._fb?.ready) return Promise.resolve();
+  if(_sessionRestorePromise) return _sessionRestorePromise;
+  _sessionRestorePromise=(async()=>{
+    try {
+      await ensureAdminInitialized();
+      const us=await getU();
+      const u=us.find(x=>x.id===sid);
+      if(u&&u.status==='active'){ setSession(u); showApp(u); }
+      else localStorage.removeItem('dh_session');
+    } catch(e) {
+      console.error('Saved session verification failed',e);
+      showToast('تعذر التحقق من الجلسة بسبب اتصال Firebase؛ سنحتفظ بها للمحاولة لاحقاً.');
+    } finally { _sessionRestorePromise=null; }
+  })();
+  return _sessionRestorePromise;
 }
 
 // ═══════════ STATE ═══════════
@@ -12408,6 +12462,7 @@ const SESSION_KEY = 'sess_' + Math.random().toString(36).slice(2);
 let CU=null, CS=null, CS_CHAPTER=null;
 let _PRESENCE_DATA = {};
 let _presenceListenerRegistered = false;
+let _PRESENCE_ERROR = false;
 
 // ═══════════ THEME ═══════════
 function applyTheme(t){
@@ -12469,7 +12524,9 @@ async function doReg(){
   if(pw.length<6) return showErr('rg-err','Password must be at least 6 characters!');
   if(!email.includes('@')) return showErr('rg-err','Invalid email address!');
   if(!window._fb?.ready) return showErr('rg-err','مفيش اتصال بالسيرفر — اتأكد من النت وجرب تاني');
-  const us = await getU();
+  let us;
+  try { us = await getU(); }
+  catch(e) { console.error('Registration user lookup failed',e); return showErr('rg-err','تعذر قراءة بيانات الحساب من Firebase. جرب تاني.'); }
   if(us.find(u=>u.sid===sid)) return showErr('rg-err','This Student ID already exists!');
   if(us.find(u=>u.email===email)) return showErr('rg-err','This email already exists!');
 
@@ -12498,7 +12555,10 @@ async function doLogin(){
   const id=document.getElementById('li-id').value.trim();
   const pw=document.getElementById('li-pw').value;
   if(!id||!pw) return showErr('li-err','Please fill in all fields!');
-  const us = await getU();
+  if(!window._fb?.ready) return showErr('li-err','مفيش اتصال بالسيرفر — اتأكد من النت وجرب تاني');
+  let us;
+  try { us = await getU(); }
+  catch(e) { console.error('Login user lookup failed',e); return showErr('li-err','تعذر قراءة بيانات الحساب من Firebase. جرب تاني.'); }
   let u=us.find(x=>(x.sid===id||x.email===id||x.name===id)&&x.password===pw);
   // admins can always enter with their number + the admin password, even if they registered earlier with another one
   if(!u && ADMIN_IDS.includes(id) && pw===ADMIN_PW) u=us.find(x=>x.sid===id&&x.role==='admin');
@@ -12531,10 +12591,59 @@ function startLiveSession(){
     DASH_LEVEL=userLevel(CU);
     if(CS && document.getElementById('subj-page').style.display!=='none' && !hasAccess(CU,CS.id)){ goHome(); showToast('🔒 المادة دي اتقفلت'); }
     else if(document.getElementById('dash-page').style.display!=='none') renderDash();
+  }, err=>{
+    console.error('Live account status listener failed',err);
+    showToast('تعذر متابعة حالة الحساب مباشرة من Firebase.');
   });
   if(kicked) stop(); else _stopWatch=stop;
 }
-window.addEventListener('fb-ready', ()=>{ if(CU) startLiveSession(); });
+window.addEventListener('fb-ready',()=>{
+  if(CU) startLiveSession();
+  else ensureAdminInitialized().then(()=>restoreSavedSession()).catch(e=>{
+    console.error('Firebase initialization failed after reconnect',e);
+    showToast('تعذر الاتصال بقاعدة البيانات.');
+  });
+});
+
+// ── Subjects opened / closed for everyone ──
+function applyGlobalAccess(data){
+  GLOBAL_ACCESS=data||{};
+  try{ localStorage.setItem('dh_global', JSON.stringify(GLOBAL_ACCESS)); }catch(e){}
+  renderSubjectsAdmin();
+  if(!CU || CU.role==='admin') return;
+  if(CS && document.getElementById('subj-page').style.display!=='none'){
+    if(!hasAccess(CU,CS.id)){ goHome(); showToast('🔒 المادة دي اتقفلت'); }
+  } else if(document.getElementById('dash-page').style.display!=='none') renderDash();
+}
+window.addEventListener('fb-ready', ()=>window._fb.watchSubjectAll(applyGlobalAccess, error=>{
+  console.error('Global subject access listener failed',error);
+  admWarn('تعذر متابعة فتح/إغلاق المواد العامة من Firebase؛ راجع Rules والاتصال.');
+  if(CU) showToast('تعذر تحديث حالة فتح/إغلاق المواد من Firebase.');
+}));
+
+function renderSubjectsAdmin(){
+  const box=document.getElementById('adm-subjects'); if(!box) return;
+  box.innerHTML=LEVEL_IDS.map(l=>`<div style="font-weight:800;color:var(--teal);font-size:12px;margin-top:10px">Level ${l}</div>`+
+    ALL_SUBJ().filter(sj=>sj.level===l).map(sj=>{
+      const g=GLOBAL_ACCESS[sj.id]||'';
+      const b=(v,t)=>`<button data-v="${v}" class="${g===v?'on':''}" onclick="setSubjectForAll('${sj.id}','${v}')">${t}</button>`;
+      return `<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:8px 0;border-bottom:1px solid var(--border);font-family:'Cairo',sans-serif;font-size:13px;color:var(--text)">
+        <span>${sj.icon} ${sj.name}</span>
+        <div class="acc-seg">${b('','عادي')}${b('open','🔓 للكل')}${b('closed','🔒 للكل')}</div></div>`;
+    }).join('')).join('');
+}
+async function setSubjectForAll(id,v){
+  if((GLOBAL_ACCESS[id]||'')===v) return;
+  const sj=ALL_SUBJ().find(x=>x.id===id);
+  const what={'':'ترجّع الإعداد العادي لمادة',open:'تفتح لكل الطلبة مادة',closed:'تقفل عند كل الطلبة مادة'}[v];
+  if(!confirm(`متأكد إنك عايز ${what} ${sj.name} (${sj.level})؟`)) return;
+  if(!window._fb?.ready){ showToast('❌ مش متصل بـ Firebase — مفيش حاجة اتغيرت'); return; }
+  try{ await window._fb.setSubjectAll(id,v); }
+  catch(e){ showToast('❌ متحفظش: '+(e.message||e)); return; }
+  const next={...GLOBAL_ACCESS}; if(v) next[id]=v; else delete next[id];
+  applyGlobalAccess(next);
+  showToast(v==='open'?'🔓 اتفتحت للكل':v==='closed'?'🔒 اتقفلت عند الكل':'✅ رجعت للوضع العادي');
+}
 
 function setSession(u){ CU=u; localStorage.setItem('dh_session',u.id); }
 
@@ -15418,6 +15527,7 @@ function bcLbRender(){
 
 // ═══════════ ADMIN ═══════════
 async function renderAdmin(){
+  renderSubjectsAdmin();
   let us;
   if(window._fb?.ready){
     try{ us = await window._fb.getUsers(); }
@@ -15427,16 +15537,28 @@ async function renderAdmin(){
       window._fbAdminListener = true;
       window._fb.listenUsers(users=>{
         _renderAdminTable(users.filter(u=>u.role!=='admin'));
+      }, error=>{
+        console.error('Admin users listener failed',error);
+        window._fbAdminListener=false;
+        admWarn('توقفت متابعة تحديثات الطلاب من Firebase؛ راجع Rules والاتصال.');
       });
     }
     if(!_presenceListenerRegistered){
       _presenceListenerRegistered = true;
       window._fb.listenPresence(data=>{
+        _PRESENCE_ERROR = false;
         _PRESENCE_DATA = data || {};
-        // update only presence cells without full re-render
         document.querySelectorAll('[data-presence-uid]').forEach(td=>{
           td.innerHTML = buildPresenceCell(td.dataset.presenceUid);
         });
+      }, error=>{
+        console.error('Admin presence listener failed',error);
+        _presenceListenerRegistered=false;
+        _PRESENCE_ERROR=true;
+        document.querySelectorAll('[data-presence-uid]').forEach(td=>{
+          td.innerHTML = buildPresenceCell(td.dataset.presenceUid);
+        });
+        admWarn('تعذر قراءة حالة الأونلاين من Firebase؛ راجع Rules والاتصال.');
       });
     }
   } else {
@@ -15469,6 +15591,7 @@ function _relTime(ts){
 }
 
 function buildPresenceCell(uid){
+  if(_PRESENCE_ERROR) return `<span class="pdot"><span class="pdot-circle offline"></span><span style="color:var(--danger)">غير متاح</span></span>`;
   const sessions = _PRESENCE_DATA[uid];
   if(!sessions) return `<span class="pdot"><span class="pdot-circle offline"></span><span style="color:var(--muted)">—</span></span>`;
   const entries = Object.entries(sessions).map(([k,s])=>({...s,_key:k}));
@@ -15546,7 +15669,9 @@ function _renderAdminTable(us){
 }
 
 async function admAct(uid,st){
-  await updateUserDB(uid, {status: st});
+  if(!window._fb?.ready) return showToast('Firebase مش متصل — التغيير متحفظش');
+  try { await updateUserDB(uid, {status: st}); }
+  catch(e) { console.error('Student status update failed',e); return showToast('فشل حفظ حالة الطالب على Firebase.'); }
   renderAdmin();
   showToast({active:'✅ Student approved!',blocked:'🚫 Student blocked',pending:'⏳ Updated'}[st]||'تم');
 }
@@ -15569,7 +15694,7 @@ function renderAccModal(u){
     const auto=autoAccess(tmp,sj.id);
     const b=(v,t)=>`<button data-v="${v}" class="${ov===v?'on':''}" onclick="setAcc('${sj.id}','${v}')">${t}</button>`;
     return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 0;border-bottom:1px solid var(--border);font-family:'Cairo',sans-serif;font-size:13px;color:var(--text)">
-      <span>${sj.icon} ${sj.name} <small style="color:var(--muted)">(${sj.level}) ${ov===''?(auto?'· مفتوح':'· مقفول'):''}</small></span>
+      <span>${sj.icon} ${sj.name} <small style="color:var(--muted)">(${sj.level}) ${GLOBAL_ACCESS[sj.id]?(GLOBAL_ACCESS[sj.id]==='open'?'· مفتوح للكل':'· مقفول للكل'):ov===''?(auto?'· مفتوح':'· مقفول'):''}</small></span>
       <div class="acc-seg">${b('','Auto')}${b('open','🔓 Open')}${b('closed','🔒 Close')}</div></div>`;
   }).join('');
 }
@@ -15580,7 +15705,9 @@ function setAcc(id,v){
 function closeAccModal(){ _accUid=null; document.getElementById('acc-modal').classList.remove('show'); }
 async function saveAccModal(){
   if(!_accUid) return;
-  await updateUserDB(_accUid,{level:_accLevel, access:_accState});
+  if(!window._fb?.ready) return showToast('Firebase مش متصل — صلاحيات المواد متحفظتش');
+  try { await updateUserDB(_accUid,{level:_accLevel, access:_accState}); }
+  catch(e) { console.error('Subject access update failed',e); return showToast('فشل حفظ صلاحيات المواد على Firebase.'); }
   closeAccModal();
   showToast('✅ Subject access saved');
   renderAdmin();
@@ -15599,11 +15726,11 @@ function closeDelModal(){
 }
 async function confirmDeleteUser(){
   if(!_delTargetId) return;
+  if(!window._fb?.ready) return showToast('Firebase مش متصل — الحساب متحذفش');
   const uid = _delTargetId;
+  try { await window._fb.deleteUser(uid); }
+  catch(e) { console.error('Student delete failed',e); showToast('❌ Delete error'); return; }
   closeDelModal();
-  if(window._fb?.ready){
-    try{ await window._fb.deleteUser(uid); } catch(e){ showToast('❌ Delete error'); return; }
-  }
   showToast('🗑️ Account deleted permanently');
   renderAdmin();
 }
@@ -15630,25 +15757,23 @@ function showToast(msg){
   t.textContent=msg; t.classList.add('show');
   setTimeout(()=>t.classList.remove('show'),3000);
 }
+window.addEventListener('firebase-operation-error',event=>{
+  if(CU && event.detail?.operation==='presence write') showToast('تعذر تسجيل حالة الأونلاين على Firebase.');
+});
 
 // ═══════════ INIT ═══════════
 (async function(){
   renderLanding();
-  // Wait for Firebase if available, else proceed immediately
+  // Wait for slower mobile connections; fb-ready also retries initialization after the timeout.
   if(!window._fb?.ready){
     await new Promise(res=>{
-      const t=setTimeout(res,8000); // max wait 8s (slow mobile networks)
+      const t=setTimeout(res,8000);
       window.addEventListener('fb-ready',()=>{ clearTimeout(t); res(); },{once:true});
     });
   }
-  await initAdmin();
-  const sid=localStorage.getItem('dh_session');
-  if(sid){
-    const us = await getU();
-    const u=us.find(x=>x.id===sid);
-    if(u&&u.status==='active'){ setSession(u); showApp(u); }
-    else localStorage.removeItem('dh_session');
-  }
+  try { await ensureAdminInitialized(); }
+  catch(e) { console.error('Firebase admin initialization failed',e); admWarn('تعذر تهيئة Firebase. راجع الاتصال وRealtime Database Rules.'); }
+  if(localStorage.getItem('dh_session')) await restoreSavedSession();
   document.getElementById('auth-modal').addEventListener('click',function(e){ if(e.target===this)closeModal(); });
   document.getElementById('del-confirm-btn').addEventListener('click', confirmDeleteUser);
   document.getElementById('del-modal').addEventListener('click',function(e){ if(e.target===this)closeDelModal(); });
@@ -15995,7 +16120,8 @@ function renderBreakdownTab(data){
 // ══════════════════════════════════════════════════════
 function buildSearchIndex(){
   const idx = [];
-  mySubjects().forEach(s=>{
+  // include subjects that have lectures but no questions yet
+  ALL_SUBJ().filter(s=>((QS[s.id]||[]).length||(CHAPTER_CONFIG[s.id]||[]).length) && hasAccess(CU,s.id)).forEach(s=>{
     idx.push({type:'subject', name:s.name, nameAr:s.nameAr, icon:s.icon, color:s.color, id:s.id, sub:'ادخل للمادة'});
     // chapters
     const chs = CHAPTER_CONFIG[s.id]||[];
@@ -16004,11 +16130,43 @@ function buildSearchIndex(){
     });
     // questions sample search
     (QS[s.id]||[]).forEach(q=>{
-      idx.push({type:'question', name:q.text.substring(0,60)+(q.text.length>60?'...':''), icon:'❓', color:s.color, subjId:s.id, sub:s.name+' — بنك الأسئلة'});
+      idx.push({type:'question', qid:q.id, full:q.text, name:q.text.substring(0,60)+(q.text.length>60?'...':''), icon:'❓', color:s.color, subjId:s.id, sub:s.name+' — بنك الأسئلة'});
     });
   });
-  return idx;
+  return idx.concat(_textIndex());
 }
+
+// plain text of the explanation + summary of every lecture the user can open
+function _plainText(html){
+  const t=document.createElement('template');
+  t.innerHTML=String(html).replace(/<\/(p|div|li|tr|td|th|h[1-6]|summary|small|b)>|<br\s*\/?>/g,'$& ');
+  t.content.querySelectorAll('style,script').forEach(x=>x.remove());
+  return t.content.textContent.replace(/[\u064B-\u0652\u0640]/g,'').replace(/\s+/g,' ').trim();
+}
+function _textIndex(){
+  const out=[];
+  ALL_SUBJ().filter(s=>hasAccess(CU,s.id)).forEach(s=>{
+    const chs=CHAPTER_CONFIG[s.id]||[];
+    (chs.length?chs:[null]).forEach(ch=>{
+      const key=ch?s.id+':'+ch.id:s.id;
+      const cnt=s.id+'_';
+      [['sharh',SHARH_SAMPLE[key],'الشرح'],['mlakhs',(ch?SUMM_CHAPTERS:SUMM)[key],'الملخص']].forEach(([pane,sample,label])=>{
+        const html=getCnt(cnt+pane+(ch?'_'+ch.id:''))||sample;
+        if(!html) return;
+        const text=_plainText(html);
+        out.push({type:'text', pane, text, norm:_admNorm(text), name:ch?ch.title:s.name, icon:ch?ch.icon:s.icon, color:ch?ch.color:s.color,
+          subjId:s.id, chapterId:ch?ch.id:'', sub:s.name+' — '+label});
+      });
+    });
+  });
+  return out;
+}
+const _esc=x=>String(x).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+function _snippet(item,nq){
+  const i=item.norm.indexOf(nq), a=Math.max(0,i-35), b=Math.min(item.text.length,i+nq.length+45);
+  return (a?'…':'')+_esc(item.text.slice(a,i))+'<mark>'+_esc(item.text.slice(i,i+nq.length))+'</mark>'+_esc(item.text.slice(i+nq.length,b))+(b<item.text.length?'…':'');
+}
+let _lastQuery='';
 
 let _searchIdx = null;
 function onSearch(val){
@@ -16021,32 +16179,38 @@ function onSearch(val){
   }
   clearBtn.classList.add('show');
   if(!_searchIdx) _searchIdx = buildSearchIndex();
-  const q = val.toLowerCase().trim();
-  const matches = _searchIdx.filter(item=>
-    item.name.toLowerCase().includes(q)||
-    (item.nameAr&&item.nameAr.toLowerCase().includes(q))
-  ).slice(0,12);
+  const q = _admNorm(val).trim();
+  _lastQuery = q;
+  const limit = {subject:3, chapter:6, text:10, question:10};
+  const groups = {subject:[], chapter:[], text:[], question:[]};
+  for(const item of _searchIdx){
+    const g=groups[item.type];
+    if(g.length>=limit[item.type]) continue;
+    const hit = item.type==='text'
+      ? q.length>1 && item.norm.includes(q)
+      : _admNorm(item.full||item.name).includes(q) || (item.nameAr && _admNorm(item.nameAr).includes(q));
+    if(hit) g.push(item);
+  }
 
-  if(!matches.length){
-    resultsEl.innerHTML=`<div class="sr-none">🔍 مفيش نتايج لـ "<strong>${val}</strong>"</div>`;
+  if(!Object.values(groups).some(g=>g.length)){
+    resultsEl.innerHTML=`<div class="sr-none">🔍 مفيش نتايج لـ "<strong>${_esc(val)}</strong>"</div>`;
     resultsEl.classList.add('show');
     return;
   }
-  const groups = {subject:[], chapter:[], question:[]};
-  matches.forEach(m=> groups[m.type].push(m));
-  const gLabels = {subject:'Subjects', chapter:'Chapters', question:'Questions'};
+  const gLabels = {subject:'Subjects', chapter:'Chapters', text:'داخل الشرح والملخص', question:'Questions'};
   let html='';
-  ['subject','chapter','question'].forEach(g=>{
+  ['subject','chapter','text','question'].forEach(g=>{
     if(!groups[g].length) return;
     html+=`<div class="sr-group-label">${gLabels[g]}</div>`;
     groups[g].forEach(m=>{
-      html+=`<div class="sr-item" onclick="searchNavigate('${g}','${m.subjId||m.id}','${m.chapterId||''}')">
+      html+=`<div class="sr-item" onclick="searchNavigate('${g}','${m.subjId||m.id}','${m.chapterId||''}','${m.qid||''}','${m.pane||''}')">
         <div class="sr-item-ico">${m.icon}</div>
         <div class="sr-item-body">
           <div class="sr-item-name">${m.name}</div>
           <div class="sr-item-sub">${m.sub||''}</div>
+          ${g==='text'?`<div class="sr-snip" dir="auto">${_snippet(m,q)}</div>`:''}
         </div>
-        <span class="sr-item-badge" style="background:${m.color}22;color:${m.color};border:1px solid ${m.color}44">${{subject:'Subject',chapter:'Chapter',question:'Question'}[g]}</span>
+        <span class="sr-item-badge" style="background:${m.color}22;color:${m.color};border:1px solid ${m.color}44">${{subject:'Subject',chapter:'Chapter',text:m.pane==='sharh'?'Notes':'Summary',question:'Question'}[g]}</span>
       </div>`;
     });
   });
@@ -16054,20 +16218,68 @@ function onSearch(val){
   resultsEl.classList.add('show');
 }
 
-function searchNavigate(type, subjId, chapterId){
-  clearSearch();
-  if(type==='subject'){
-    openSubj(subjId);
-  } else if(type==='chapter'){
-    openSubj(subjId);
-    setTimeout(()=>{
-      const ch = (CHAPTER_CONFIG[subjId]||[]).find(c=>c.id===chapterId);
-      if(ch) enterChapter(ch);
-    },200);
-  } else if(type==='question'){
-    openSubj(subjId);
-    setTimeout(()=>swSub('bank', document.querySelectorAll('.stab')[2]), 300);
+function goTo(subjId, chapterId, qid){
+  if(typeof CS_EXAM_MODE!=='undefined'){ CS_EXAM_MODE=false; CS_EXAM_SHUFFLED=null; }
+  openSubj(subjId);
+  if(!CS || CS.id!==subjId || document.getElementById('subj-page').style.display!=='block') return;
+  const chs = CHAPTER_CONFIG[subjId]||[];
+  if(qid && !chapterId){
+    const ch = chs.find(c=>c.qPrefixes.some(p=>qid.startsWith(p)));
+    if(ch) chapterId = ch.id;
   }
+  if(chapterId) openChapter(chapterId);
+  if(!qid){ window.scrollTo(0,0); return; }
+  if(chs.length && !CS_CHAPTER){
+    // question outside every chapter: show the whole subject bank
+    document.getElementById('chapter-select-wrap').style.display='none';
+    document.getElementById('sub-tabs').style.display='flex';
+    document.getElementById('ch-back-strip').style.display='flex';
+    document.getElementById('ch-active-label').textContent='❓ Question Bank';
+  }
+  swSub('bank', [...document.querySelectorAll('.stab')].find(b=>b.textContent.includes('Question')));
+  setTimeout(()=>{
+    const card = document.getElementById('qc-'+qid);
+    if(!card) return;
+    card.scrollIntoView({behavior:'smooth', block:'center'});
+    card.style.outline='3px solid var(--orange)';
+    setTimeout(()=>card.style.outline='', 3500);
+  }, 400);
+}
+
+function searchNavigate(type, subjId, chapterId, qid, pane){
+  const query=_lastQuery;
+  clearSearch();
+  goTo(subjId, type==='chapter'||type==='text'?chapterId:'', type==='question'?qid:'');
+  if(type==='text' && CS && CS.id===subjId) showText(pane, query);
+}
+
+// open the right tab, then scroll to the smallest block that holds the searched words
+function showText(pane, query){
+  const tab=[...document.querySelectorAll('.stab')].find(b=>b.textContent.includes(pane==='sharh'?'Notes':'Summary'));
+  if(tab) swSub(pane, tab);
+  setTimeout(()=>{
+    const root=document.getElementById('c-'+pane);
+    if(!root) return;
+    // ignore spaces: neighbouring blocks have none between them in textContent
+    const flat=t=>_admNorm(t).replace(/\s+/g,'');
+    const norm=e=>flat(e.textContent), want=flat(query);
+    let el=root;
+    for(;;){
+      const next=[...el.children].find(c=>!c.matches('.sharh-toc,style,script,button') && norm(c).includes(want));
+      if(!next) break;
+      el=next;
+    }
+    if(el===root) return;
+    // an inline word is too small to notice: mark its whole paragraph
+    el=el.closest('svg')?.parentElement || el.closest('p,li,tr,h3,h4,h5,summary,.dx-row') || el;
+    for(let x=el;x&&x!==root;x=x.parentElement){
+      if(x.tagName==='DETAILS') x.open=true;
+      if(x.classList.contains('ch-body')){ x.classList.add('open'); x.previousElementSibling?.classList.add('open'); }
+    }
+    el.scrollIntoView({behavior:'smooth', block:'center'});
+    el.style.outline='3px solid var(--orange)';
+    setTimeout(()=>el.style.outline='', 4000);
+  }, 500);
 }
 
 function clearSearch(){
@@ -16875,13 +17087,7 @@ function notifClick(id){
   if(notif?.link && notif.link.type!=='none'){
     const {type,subj,ch} = notif.link;
     if(type==='subject') openSubj(subj);
-    else if(type==='chapter'){
-      openSubj(subj);
-      setTimeout(()=>{
-        const chapter = (CHAPTER_CONFIG[subj]||[]).find(c=>c.id===ch);
-        if(chapter) enterChapter(chapter);
-      },250);
-    }
+    else if(type==='chapter') goTo(subj, ch);
   }
 }
 
