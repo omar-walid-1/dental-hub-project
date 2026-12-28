@@ -6688,6 +6688,16 @@ QS['physio201'].push(...[{"id": "ph1-n001", "starred": false, "lec": "ph1", "tex
 (function(){var st=new Set(["ph1-q032", "ph1-n005", "ph2-q021", "ph1-q029", "ph3-q011", "ph1-q013", "ph2-q018", "ph3-x001", "ph3-q012", "ph2-q013", "ph1-q015", "ph1-x007", "ph1-q030", "ph1-q021", "ph3-q010", "ph2-x004", "ph2-n005"]);QS.physio201.forEach(q=>{if(st.has(q.id))q.starred=true});})();
 QS['physio201'].push(...[{"id": "ph1-e001", "starred": true, "lec": "ph1", "text": "Cardiac contractility refers to:", "options": ["The ability of the heart to contract with varying force at a given muscle length", "The ability of the heart to generate its own impulses", "The ability of the heart to conduct impulses", "The change in force caused only by a change in initial length"], "answer": 0, "explanation": "\u2714 The ability of the heart to contract with varying force at a given muscle length"}, {"id": "ph3-e001", "starred": true, "lec": "ph3", "text": "During exercise, cardiac output increases mainly due to:", "options": ["Increased afterload", "Increased heart rate and contractility", "Decreased venous return", "Increased parasympathetic activity"], "answer": 1, "explanation": "\u2714 Increased heart rate and contractility"}]);
 
+/* ph1-x013 wording = lecture slides */
+(function(){var q=QS.physio201.find(function(a){return a.id==='ph1-x013'});if(!q)return;var right=q.options[q.answer];
+q.options=q.options.map(function(o){return o===right?'Slow Ca²⁺–Na⁺ channels':(/^Na/.test(o)?'Fast Na⁺ channels':o)});
+q.explanation='✔ Slow Ca²⁺–Na⁺ channels — Phase 2: Ca²⁺ influx (& Na⁺) through slow Ca²⁺–Na⁺ channels, balanced by K⁺ efflux.';})();
+
+(function(){const fix={'ph3-n002':{options:[1,'Skin vasodilatation'],explanation:'✔ Skin vasodilatation — Extreme temperatures: in high temperatures → skin VD'},
+'ph3-n004':{explanation:'✔ Increased uterine and placental blood flow — placental arterio-venous shunts'},
+'ph1-x014':{text:'Concerning slow Ca²⁺–Na⁺ channels in cardiac muscle, all are true EXCEPT:'}};
+for(const q of QS.physio201){const f=fix[q.id];if(!f)continue;if(f.text)q.text=f.text;if(f.options)q.options[f.options[0]]=f.options[1];if(f.explanation)q.explanation=f.explanation;}})();
+
 const SUMM = {};
 
 // Sample explanation per subject
@@ -11722,6 +11732,7 @@ function resetMatching(){
   qs.forEach(q=>{delete _mState[q.id];});
   renderMatching();
 }
+;
 
 /* lessons (شرح + ملخص) load separately, after the page is ready */
 var LOADING_HTML='<div class="lblock" style="text-align:center;padding:28px">⏳ جاري تحميل الشرح...<br><small>لو طوّل، اتأكد من النت</small></div>';
@@ -11731,7 +11742,7 @@ window.onLessons=function(){
 };
 (function load(tries){
   var t=document.createElement('script');
-  t.src='lessons.js?v=a80540ba';
+  t.src='lessons.js?v=30a2dd61';
   t.onerror=function(){ t.remove(); setTimeout(function(){load(tries+1)},Math.min(3000*(tries+1),15000)); };
   document.body.appendChild(t);
 })(0);
