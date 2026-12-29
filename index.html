@@ -11733,6 +11733,7 @@ function resetMatching(){
   renderMatching();
 }
 ;
+;
 
 /* lessons (شرح + ملخص) load separately, after the page is ready */
 var LOADING_HTML='<div class="lblock" style="text-align:center;padding:28px">⏳ جاري تحميل الشرح...<br><small>لو طوّل، اتأكد من النت</small></div>';
@@ -11742,7 +11743,7 @@ window.onLessons=function(){
 };
 (function load(tries){
   var t=document.createElement('script');
-  t.src='lessons.js?v=30a2dd61';
+  t.src='lessons.js?v=b4cd7b55';
   t.onerror=function(){ t.remove(); setTimeout(function(){load(tries+1)},Math.min(3000*(tries+1),15000)); };
   document.body.appendChild(t);
 })(0);
